@@ -1,0 +1,146 @@
+name: Live Voice
+
+on:
+  push:
+    branches: [main, 'release/**']
+    tags: ['v*']
+  pull_request:
+    branches: [main, 'release/**']
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: Voice source policy
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sdk: ${{ steps.pin.outputs.sdk }}
+    steps:
+      - name: Check branch and PR title
+        shell: bash
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          topic='^(feat|fix|refactor|perf|exp|docs|test|build|ci|chore)/[a-z0-9]+(-[a-z0-9]+)*$'
+          maintenance='^release/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          title='^[a-z]+(\([a-zA-Z0-9._/-]+\))?!?: .+'
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$GITHUB_HEAD_REF" =~ $topic ]] || { echo '::error::Expected type/short-topic'; exit 1; }
+            [[ "$PR_TITLE" =~ $title ]] || { echo '::error::Expected a Conventional Commits title'; exit 1; }
+          elif [[ "$GITHUB_REF_TYPE" == branch && "$GITHUB_REF_NAME" != main ]]; then
+            [[ "$GITHUB_REF_NAME" =~ $maintenance || "$GITHUB_REF_NAME" =~ $topic ]]
+          fi
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: pin
+        name: Resolve the reviewed SDK gitlink
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk=$(git ls-tree HEAD -- sdk | awk '$1=="160000" && $2=="commit" {print $3}')
+          [[ "$sdk" =~ ^[0-9a-f]{40}$ ]]
+          echo "sdk=$sdk" >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Voice verification (${{ matrix.os }})
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: 1.96.0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Fetch the pinned public SDK without credentials
+        env:
+          SDK_SHA: ${{ needs.source.outputs.sdk }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          git init -q sdk
+          git -C sdk -c credential.helper= fetch --no-tags --depth=1 https://github.com/Project-Persistent-Cognitive-System/pcs-sdk.git "$SDK_SHA"
+          git -C sdk checkout --detach FETCH_HEAD
+          [[ "$(git -C sdk rev-parse HEAD)" == "$SDK_SHA" ]]
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Validate compatibility and release identity
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            python -B tools/release.py --tag "$GITHUB_REF_NAME"
+          else
+            python -B tools/release.py
+          fi
+      - name: Fetch locked dependencies
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.96.0 --profile minimal --component rustfmt,clippy
+          cargo fetch --locked
+      - name: Format, lint and replay GPT and MOSS offline
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
+          cargo clippy --offline --locked --workspace --all-targets -- -D warnings -D dead_code -D unused_imports
+          cargo test --offline --locked --workspace --all-targets
+      - name: Build and inspect the native plugin
+        run: |
+          set -euo pipefail
+          python -B tools/release.py --out target/dist
+          python -B tools/check_dist.py target/dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: voice-${{ matrix.os }}
+          path: target/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    name: Draft Live Voice release
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: voice-*
+          path: dist
+          merge-multiple: true
+      - name: Verify and attach all three native builds
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages=(*.pcsp)
+          [[ ${#packages[@]} == 3 ]]
+          assets=()
+          for package in "${packages[@]}"; do
+            for file in "$package" "${package%.pcsp}.LICENSE.txt" "${package%.pcsp}.THIRD-PARTY.txt" "${package%.pcsp}.COPYRIGHT-library.html"; do
+              [[ -s "$file" && "$(sha256sum -- "$file")" == "$(cat -- "$file.sha256")" ]]
+              assets+=("$file" "$file.sha256")
+            done
+          done
+          options=(--repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then options+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "${options[@]}" -- "${assets[@]}"

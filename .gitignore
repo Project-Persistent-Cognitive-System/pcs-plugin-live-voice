@@ -1,0 +1,6 @@
+/target/
+*.pcm
+*.jsonl
+
+# Only the portable project binding is versioned.
+.codex/config.toml.backup.*

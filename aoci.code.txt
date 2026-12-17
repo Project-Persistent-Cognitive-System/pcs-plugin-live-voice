@@ -1,0 +1,34 @@
+#AOCI-CODE-VOLUME: 1
+
+===H:/PCS/plugins/live-voice/===
+.gitattributes[FC5T]: F:固定文本检出行为并保留二进制内容 | R:code:AGENTS.md | A:- | S:使用 LF 保持原始字节摘要跨平台一致
+.gitignore[FS6T]: F:阻止构建树、消费音频、逐行审计和配置备份进入版本管理 | R:code:src/record.rs,code:.codex/config.toml | A:- | S:原始回放材料仍须存放在获准的本地目录
+.gitmodules[FV7T]: F:把同级 SDK 仓库作为独立语音工程的 sdk 子模块 | R:code:Cargo.toml,code:README.md | A:pcs-sdk | S:相对地址由语音仓库的远端解析，版本由 Git 链接固定，不能跟随分支任意前进
+AGENTS.md[SG9S]: F:规定语音插件授权、分支和版本、公开 SDK 兼容性、离线验证、许可分发与 AOCI 维护纪律 | R:code:Cargo.toml,code:.gitmodules,code:src/verification.rs,code:manifest.json,code:.github/workflows/voice.yml,code:LICENSE,code:.codex/config.toml | A:main,LiveVoice,AOCI,Apache-2.0 | S:插件与 SDK 独立升版，集成固定合并后的提交。回放不得访问设备或云端，模拟消费不证明交付。外部 PR 不得获取密钥，发布前核对宿主联调以及嵌套许可和文件内署名
+Cargo.lock[FV7L]: F:锁定独立语音包、SDK 依赖链及 WebSocket 和 TLS 的具体版本 | R:code:Cargo.toml,code:.gitmodules | A:live-voice,pcs-plugin-sdk,tokio-tungstenite,rustls | S:外部包可与宿主锁定版本不同，分发声明需要分别收集
+Cargo.toml[FV8T]: F:声明 Live Voice 的 Apache-2.0 许可与代码仓，配置独立 Cargo 工作区、SDK 路径、异步网络及体积优先的发行构建 | R:code:Cargo.lock,code:.gitmodules,code:src/main.rs,code:LICENSE,code:tools/release.py | A:live-voice,workspace,pcs-plugin-sdk,profile.release,license | S:显式排除 sdk 工作区以免吸收其开发依赖，只直接依赖 PCS 的 SDK 包。公开源码仍禁止发布到包注册表
+README.md[SE8S]: F:说明安装授权、四种模式和音频处理，给出公开 SDK 检出、宿主回放、原生打包与再分发要求 | R:code:manifest.json,code:src/config.rs,code:src/session.rs,code:src/playback.rs,code:tools/release.py,code:tools/check_dist.py,code:.github/workflows/voice.yml,code:LICENSE | A:converse,replay-moss,replay-gpt,moss-live,gpt-live,PCS_VOICE_PACKAGE | S:无麦克风和扬声器，回放不验证真实音色。云端须独立凭据。个人 fork 需指定官方 SDK 地址。安装只读 pcsp，分发同时携带许可、第三方清单和标准库声明及摘要
+manifest.json[FE8T]: F:声明原生语音持续动作、毫秒计量、私有服务目录、两页设置及托管资源条件 | R:code:src/config.rs,code:src/main.rs,code:README.md | A:converse,audio_ms,ui_schema,settings_schema,credential_file,input_pcm | S:必须显式授予 speech 资源。回放采用模拟条目，音色只对 GPT 可见，云端才要求密钥和音频引用
+LICENSE[SV8M]: F:提供第一方源码及发行物采用的 Apache License 2.0 完整条款和应用附录 | R:code:Cargo.toml,code:README.md,code:tools/release.py,code:tools/check_dist.py | A:Apache-2.0 | S:打包按官方文本原始字节摘要核验，附录中的占位符属于标准许可原文。第三方依赖和标准库另附声明
+
+===H:/PCS/plugins/live-voice/.codex/===
+config.toml[FC5T]: F:配置 Codex 从语音工程所在工作目录拉起 AOCI 服务 | R:code:AGENTS.md | A:mcp_servers.aoci | S:需要 pwsh，优先查找 Windows 用户安装，再从 PATH 解析程序
+
+===H:/PCS/plugins/live-voice/src/===
+config.rs[FC8S]: F:解析实例语音模式，校验音色与本地文件，创建分帧 PCM 输入和尾静音 | R:code:manifest.json,code:src/provider.rs,code:src/session.rs | A:Settings,Mode,ReplaySource,parse,credential,source | S:离线拒绝云端。仅 GPT 有音色白名单。文件路径须为绝对路径，PCM 必须为无 RIFF 头的16kHz单声道有符号16位小端样本，尾静音最长15秒
+fixture.rs[TN7S]: F:通过内存 WebSocket 双工对端模拟两种服务的会话、打断、委派和背景变化 | R:code:src/provider.rs,code:src/session.rs,code:src/config.rs,code:src/verification.rs | A:pair,event,simulate | S:使用真实编解码和脚本驱动的合成音频，只证明协议序列与回执行为
+main.rs[EE8T]: F:注册 LiveVoice 并把 SDK 任务权限、上下文、观察、效果和边界映射为本地会话接口 | R:code:src/session.rs,code:src/config.rs,code:manifest.json,code:Cargo.toml | A:LiveVoice,ActionSession,Host,activate,execute,main | S:仅接受持续 converse，原始参数不传给供应商的指令通道。只在 Running 时继续，消费前缀上报为估计的 Executed
+playback.rs[DE8M]: F:维护有界播放队列、生成与实际模拟消费水位、分块确认、打断与字幕 | R:code:src/session.rs,code:src/provider.rs,code:src/verification.rs | A:ReplaySink,Ledger,enqueue,tick,stop,interrupted | S:播放每拍只消耗20毫秒，缓存至多12秒及256块。服务端完成不代表消费。打断保留无关回复，只报告被打断队首的已消耗部分
+provider.rs[IN8M]: F:编码 GPT 和 MOSS 双工会话、拒绝外部委派、分通道增量投影并解析媒体与用量事件 | R:code:src/config.rs,code:src/fixture.rs,code:src/session.rs,code:src/playback.rs | A:Provider,Projection,Decoder,Event,Chunk,Reply | S:音色只在 GPT 首帧。MOSS 下行48kHz，每块二进制须有配对上下文。外界背景不能拼入指令，投影按版本去旧并按 UTF8 边界切分
+record.rs[PO7T]: F:按任务异步写入可选的消费样本文件和逐行事件审计 | R:code:src/session.rs,code:src/config.rs,code:.gitignore | A:Recorder,Entry,open,record | S:限定绝对目录和任务标识，独占新建，队列128项满时返回错误。只存模拟消费的输出，审计时刷新两个文件
+session.rs[AE9M]: F:调度双工会话的输入、播放、观察、投影、撤销和消费边界，合并会话记录 | R:code:src/main.rs,code:src/config.rs,code:src/provider.rs,code:src/playback.rs,code:src/fixture.rs,code:src/record.rs,code:src/transcript.rs | A:Host,LiveSession,run,project,drive,report | S:创建计费连接前校验输入。20毫秒节拍跳过逾期帧，50拍先报前缀再请求边界。拒绝观察不重试，撤销优先、交接不补新效果，断线不自动重开
+transcript.rs[KE7S]: F:把输入增量与轮次快照整理为短句、显式修订和待核实观察 | R:code:src/session.rs,code:src/provider.rs,code:src/playback.rs | A:Transcript,delta,phrase,snapshot,uncertainty | S:按标点、25拍静默、75拍总时长或结束切分。最多记16个轮次，同轮非修订更新不重复提交
+verification.rs[TE8M]: F:以宿主替身验证双协议回放、授权投影和意图修订、交接撤销、回执及错配拒绝 | R:code:src/session.rs,code:src/fixture.rs,code:src/provider.rs,code:src/playback.rs,code:src/record.rs | A:TestHost,replay,hard_revoke_drops_audio_and_never_reuses_the_session,mismatched_sessions_or_unpaired_media_fail_closed | S:拒收观察时仍可执行本地消费。按样本字节核对前缀和记录，交接只保留旧前缀，撤销后不能复用会话。无外部设备和付费调用
+
+===H:/PCS/plugins/live-voice/.github/workflows/===
+voice.yml[OV8S]: F:核验分支和 PR、匿名检出公开 SDK 的固定提交，在 Linux、Windows 和 macOS 执行离线回放、打包与分发检查 | R:code:tools/release.py,code:tools/check_dist.py,code:src/verification.rs,code:.gitmodules,code:Cargo.lock,code:AGENTS.md | A:source,verify,draft,SDK_SHA | S:所有 PR 只读且不依赖部署密钥。SDK 仓地址固定，提交取自检出的 gitlink。仅新建版本标签且三平台通过后允许写草稿，须逐包复核制品和三份声明的摘要
+
+===H:/PCS/plugins/live-voice/tools/===
+release.py[OV8S]: F:核验版本、清单、协议、SDK 固定提交、许可与附注标签，编译并重读原生插件包，为包及相邻声明输出摘要 | R:code:Cargo.toml,code:manifest.json,code:.gitmodules,code:LICENSE,code:tools/notices.py,code:tools/check_dist.py,code:.github/workflows/voice.yml | A:check,pack,distribute,--tag,--out,--notices-out | S:SDK 须干净且匹配 HEAD。仅用 Rust 1.96.0，解析新临时目录真实路径避免 macOS 别名，复制二进制断开硬链接。禁止覆盖。仅导出声明时由集成方附标准库原文
+check_dist.py[TV7T]: F:独立复核本机发行目录的四份文件及摘要，用 Cargo 依赖树比对第三方清单和关键授权文本 | R:code:tools/notices.py,code:tools/release.py,code:LICENSE,code:.github/workflows/voice.yml | A:verify | S:从语音仓根目录执行，仅接受一个原生包。对照正常及构建依赖，不把纯测试依赖列为缺失
+notices.py[OV8T]: F:根据 Cargo 离线发行构建的产物记录定位可执行文件和依赖，收集嵌套许可、数据条款与源文件署名，按正文去重 | R:code:Cargo.toml,code:Cargo.lock,code:tools/release.py,code:tools/check_dist.py | A:build,documents,ring_credits | S:缓存命中、构建工具和过程宏均纳入。第一方仅允许当前包与 SDK 目录中声明 Apache-2.0 的包。ring 的 ISC 署名需从源文件补齐，外部包缺文本或声明即停止

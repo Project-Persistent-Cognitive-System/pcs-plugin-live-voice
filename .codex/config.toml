@@ -1,0 +1,8 @@
+# AOCI chooses the repository containing the working directory.
+# Use the Windows per-user installation, otherwise resolve aoci on PATH.
+[mcp_servers.aoci]
+command = "pwsh"
+args = [
+  "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+  '$ErrorActionPreference = "Stop"; $exe = if ($IsWindows -and (Test-Path -LiteralPath "$env:LOCALAPPDATA/Programs/AOCI-CODE/aoci.exe")) { "$env:LOCALAPPDATA/Programs/AOCI-CODE/aoci.exe" } else { (Get-Command aoci -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source }; & $exe mcp; exit $LASTEXITCODE'
+]

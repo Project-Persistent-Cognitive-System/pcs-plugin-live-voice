@@ -1,0 +1,65 @@
+{
+  "api": 2,
+  "id": "live-voice",
+  "version": "0.1.1-alpha",
+  "runtime": "native",
+  "observe": true,
+  "state_schema": null,
+  "usage_unit": "audio_ms",
+  "settings_schema": {
+    "type":"object",
+    "properties":{
+      "provider":{"type":"string","default":"replay-moss","enum":["replay-moss","replay-gpt","moss-live","gpt-live"]},
+      "voice":{"type":"string","default":"marin","enum":["marin","pearl","halo","meridian","harema","shida","noeul"]},
+      "tail_ms":{"type":"integer","minimum":0,"maximum":15000},
+      "credential_file":{"type":"string"},
+      "input_pcm":{"type":"string"}
+    },
+    "required":["provider","credential_file","input_pcm"]
+  },
+  "ui_schema":{
+    "catalog":{
+      "providers":[
+        {"id":"replay-moss","label":"MOSS 离线回放","simulated":true},
+        {"id":"replay-gpt","label":"GPT 离线回放","simulated":true},
+        {"id":"moss-live","label":"MOSS Live 云端"},
+        {"id":"gpt-live","label":"GPT Live 云端"}
+      ],
+      "models":[
+        {"id":"replay-moss-1.1","provider":"replay-moss","label":"MOSS 回放","kind":"audio"},
+        {"id":"replay-gpt-1.1","provider":"replay-gpt","label":"GPT 回放","kind":"audio"},
+        {"id":"moss-live-1.1","provider":"moss-live","label":"MOSS Live 1.1","kind":"audio"},
+        {"id":"gpt-live-1.1","provider":"gpt-live","label":"GPT Live 1.1","kind":"audio"}
+      ]
+    },
+    "pages":[
+      {"id":"session","title":"语音会话","groups":[
+        {"title":"运行模式","fields":[
+          {"key":"provider","widget":"provider-picker","label":"语音服务","source":"private","help":"离线回放只用合成输入。云端模式需要在线实例，会向所选服务发送音频和获准的上下文。"},
+          {"key":"voice","widget":"voice-picker","label":"GPT 音色","visible_if":{"field":"provider","in":["replay-gpt","gpt-live"]},"help":"回放只核对协议，不合成所选音色。"}
+        ]},
+        {"title":"回放时序","fields":[
+          {"key":"tail_ms","widget":"number","label":"尾静音（毫秒）","help":"留空使用模式默认值，离线 100 毫秒，云端 4000 毫秒。"}
+        ]}
+      ]},
+      {"id":"media","title":"云端输入","groups":[
+        {"title":"音频与凭据","fields":[
+          {"key":"credential_file","widget":"credential","label":"插件专用密钥","visible_if":{"field":"provider","in":["gpt-live","moss-live"]},"help":"切换供应商时必须重新提供密钥，不会读取 PCS 主模型的密钥。"},
+          {"key":"input_pcm","widget":"media-resource","label":"单声道 16 kHz PCM16LE","visible_if":{"field":"provider","in":["gpt-live","moss-live"]},"help":"最多 10 MiB，需有权向所选服务发送该录音。"}
+        ]}
+      ]}
+    ]
+  },
+  "actions": [{
+    "name": "converse",
+    "description": "使用已配置的音频回放流进行持续语音对话。输入、输出与路径由实例配置限定。模拟播放仅证明本地消费。",
+    "continuous": true,
+    "resource": "speech",
+    "parameters": {
+      "type": "object",
+      "properties": {"instruction": {"type": "string"}},
+      "required": [],
+      "additionalProperties": false
+    }
+  }]
+}

@@ -1,0 +1,36 @@
+[package]
+name = "live-voice"
+version = "0.1.1-alpha"
+license = "Apache-2.0"
+repository = "https://github.com/Project-Persistent-Cognitive-System/pcs-plugin-live-voice"
+edition = "2021"
+rust-version = "1.80"
+publish = false
+
+[workspace]
+resolver = "2"
+exclude = ["sdk"]
+
+[lints.clippy]
+unwrap_used = "deny"
+await_holding_lock = "deny"
+
+[dependencies]
+pcs-plugin-sdk = { path = "sdk/crates/pcs-plugin-sdk" }
+tokio = { version = "1.40", features = ["rt", "net", "macros", "sync", "time", "fs", "io-util"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+bytes = "1"
+base64 = "0.22"
+
+[dev-dependencies]
+tempfile = "3.12"
+
+[profile.release]
+strip = true
+lto = "thin"
+opt-level = "s"
+codegen-units = 1
