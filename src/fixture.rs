@@ -25,7 +25,7 @@ async fn event(ws: &mut Socket, value: Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn simulate(mut ws: Socket, provider: Provider) -> Result<()> {
+pub(crate) async fn simulate(mut ws: Socket, provider: Provider, realtime: bool) -> Result<()> {
     let first: Value = serde_json::from_str(ws.next().await.ok_or("missing start")??.to_text()?)?;
     match provider {
         Provider::Gpt if first["type"] == "session.start"
@@ -59,15 +59,18 @@ pub(crate) async fn simulate(mut ws: Socket, provider: Provider) -> Result<()> {
                     continue;
                 }
                 "session.close" => {
-                    if frames < 60
-                        || !declined
-                        || (provider == Provider::Moss
-                            && ack
-                                != [
-                                    "playback.chunk.completed",
-                                    "playback.completed",
-                                    "playback.stopped",
-                                ])
+                    // A remote party can leave at any time, even without
+                    // confirming a single frame. File replay is deterministic.
+                    if !realtime
+                        && (frames < 60
+                            || !declined
+                            || (provider == Provider::Moss
+                                && ack
+                                    != [
+                                        "playback.chunk.completed",
+                                        "playback.completed",
+                                        "playback.stopped",
+                                    ]))
                     {
                         return Err("incomplete offline scenario".into());
                     }
@@ -104,7 +107,7 @@ pub(crate) async fn simulate(mut ws: Socket, provider: Provider) -> Result<()> {
                         let millis = object["played_audio_ms"]
                             .as_u64()
                             .ok_or("missing partial progress")?;
-                        if millis == 0 || millis >= 400 {
+                        if (!realtime && millis == 0) || millis >= 400 {
                             return Err("bad partial head".into());
                         }
                         event(
@@ -120,7 +123,8 @@ pub(crate) async fn simulate(mut ws: Socket, provider: Provider) -> Result<()> {
                 _ => return Err("unrecognized fixture request".into()),
             }
         };
-        if !enabled || audio.len() > 640 || audio.len() % 2 != 0 {
+        if !enabled || audio.len() > 640 || audio.len() % 2 != 0 || (realtime && audio.len() != 640)
+        {
             return Err("bad replay input".into());
         }
         frames += 1;
@@ -139,6 +143,8 @@ pub(crate) async fn simulate(mut ws: Socket, provider: Provider) -> Result<()> {
                     json!({"type":"session.output_transcript.delta","delta":"回放测试。"}),
                 )
                 .await?;
+                // A synthetic response only. Never reflect the caller's
+                // private PCM, even while exercising the transport offline.
                 event(&mut ws,json!({"type":"session.output_audio.delta","delta":STANDARD.encode(tone(16000,200))})).await?;
             }
             (Provider::Moss, 2 | 3) => {

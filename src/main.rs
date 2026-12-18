@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod config;
 mod fixture;
+mod media;
 mod playback;
 mod provider;
 mod record;
@@ -21,7 +22,10 @@ struct LiveVoice;
 
 impl Plugin for LiveVoice {
     async fn activate(&self, ctx: PluginContext) -> Result<()> {
-        Settings::parse(ctx.settings, ctx.offline)?;
+        let settings = Settings::parse(ctx.settings, ctx.offline)?;
+        if settings.realtime && !ctx.ports.enabled(media::CHANNEL) {
+            return Err("media port unavailable".into());
+        }
         Ok(())
     }
 
@@ -29,15 +33,23 @@ impl Plugin for LiveVoice {
         // The host compiles this optional argument into ContextView.intent.
         // Do not forward a raw argument to the provider instruction channel.
         let valid = session.args.as_object().is_some_and(|args| {
-            args.iter()
-                .all(|(k, v)| k == "instruction" && v.is_string())
+            args.iter().all(|(k, v)| {
+                matches!(k.as_str(), "instruction" | "media_session") && v.is_string()
+            })
         });
         if session.action != "converse" || !session.continuous || !valid {
             return Err("invalid voice action".into());
         }
         let settings = Settings::parse(session.ctx.settings.clone(), session.ctx.offline)?;
         let task = session.task.clone();
-        session::run(session, settings, &task).await
+        // Only the host can bind this opaque ID. Do not expose it in the
+        // published action schema, projections, observations, or result.
+        let media = media::Media::bind(
+            settings.realtime,
+            session.args.get("media_session"),
+            &session.ctx.ports,
+        )?;
+        session::run(session, settings, &task, media).await
     }
 }
 

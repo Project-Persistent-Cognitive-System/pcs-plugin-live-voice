@@ -1,6 +1,6 @@
 # Live Voice · PCS 原生插件 v2
 
-`live-voice` 只注册一个持续动作 `converse`。它以单声道 PCM 文件或内置合成流作为输入，在本地按时钟模拟消费回复。进程没有麦克风和扬声器接口。宿主通过独立的 Rust SDK 签发动作、更新投影、接收低可信观察和增量效果。内核、宿主和 IPC 都无需理解供应商的音频格式。
+`live-voice` 只注册一个持续动作 `converse`。默认使用合成流或单声道 PCM 文件回放。开启实时输入后，由宿主绑定外部媒体端点。插件不访问麦克风和扬声器。宿主通过独立的 Rust SDK 签发动作、更新投影、接收低可信观察和增量效果。内核、宿主和 IPC 都无需理解供应商的音频格式。
 
 ## 离线体验
 
@@ -33,9 +33,18 @@ python -B $cli --config $cfg list
 
 ## 受管设置与音色
 
-通过委托人鉴权后，可在 `/api/v1/plugins/instances/voice/settings` 读取并修改此实例的配置。插件清单将运行模式、音色和尾静音放在会话页，将云端所需凭据和音频放在输入页。GPT 模式可设置 `voice`，默认 `marin`，允许值参考 [GPT-Live 的会话音色选项](https://developers.openai.com/api/docs/guides/live-conversations#voice-options) 中清单列出的子集。离线回放只验证请求结构，无法验证云端声音。
+通过委托人鉴权后，可在 `/api/v1/plugins/instances/voice/settings` 读取并修改此实例的配置。插件清单将运行模式、音色和尾静音放在会话页，将云端所需凭据和回放文件放在输入页。GPT 模式可设置 `voice`，默认 `marin`，允许值参考 [GPT-Live 的会话音色选项](https://developers.openai.com/api/docs/guides/live-conversations#voice-options) 中清单列出的子集。离线回放只验证请求结构，无法验证云端声音。
 
 可通过控制面上传插件专用密钥与单声道 16 kHz PCM16LE（至多 10 MiB），用返回的引用分别填写 `credential_file` 和 `input_pcm`。更换供应商需更换密钥。上传不会启动语音会话。确认保存才切换实例代次，保存后请核对实际状态。离线实例拒绝激活云端模式。CLI 设置中的本地路径保留在本机，控制面不能选择路径或调整 `record_dir`。
+
+## 实时媒体端口
+
+在插件设置中开启「实时媒体端口」，或设 `"realtime":true`。仅对协商并授权 `media.v1` 的实例有效，语音资源仍需单独授权。云端需在线实例与插件专用凭据。文件回放与实时输入互斥，切换时移除 `input_pcm` 和 `record_dir`。实时模式不写音频、会话记录或凭据。离线联调用 `{"provider":"replay-gpt","realtime":true}` 或 `replay-moss`，回复、转写和委派均由内存中的模拟对端产生。
+
+1. 宿主在执行时绑定一次性 `media_session`。公开动作只接受可选 `instruction`，模型不能选择会话。绑定缺失、权限不足或配置不符时，在打开计费连接前拒绝。
+2. 模型握手完成、首批投影已发送后，插件才发 `ready`。双方使用 `Port(channel="media.v1", id=0)`。JSON 头含 `op` 和 `session`。每个 `pcm` 包携带从 1 开始、按方向独立递增的 `seq` 和 640 字节二进制负载，即 20 ms 的单声道 16 kHz PCM16LE。MOSS 下行先做有状态低通滤波再按 3:1 降采样。原始音频仅经授权的数据通道，不进入认知事件。
+3. 下行最多 3 帧在途。端点发送对应帧后返回带原序号的 `consumed`。只提交连续确认前缀，重复或已清空的回执不推进水位。末帧补零不计消费。MOSS 停止当前回复时发 `flush`，清空该回复未确认部分与滤波历史。上行序号缺口、接收器落后、最早在途帧 2 秒未确认或授权失效均终止动作。
+4. 收到 `closed` 时立即停止双向媒体并关闭模型会话，无需补发静音。正常关闭最多等 5 秒取最终用量。结果 `evidence` 分为 `simulated`、`endpoint_acknowledged` 和无确认的 `none`。最后两种仅说明本次传输的回执状态，仍需独立验证对方听见和理解。
 
 ## 真实供应商与文件回放
 
@@ -59,10 +68,10 @@ python -B $cli --config $cfg list
 
 | 模式 | 传输和播放语义 |
 |---|---|
-| `gpt-live` | [GPT-Live 1.1 主 WebSocket](https://developers.openai.com/api/docs/guides/voice-websockets)，双向 16 kHz Base64。没有逐块播完事件，消费样本按本地时钟累计，队列排空后才附估计字幕。参见[上下文与结案](https://developers.openai.com/api/docs/guides/live-conversations)及[客户端委派](https://developers.openai.com/api/docs/guides/live-delegation)。 |
+| `gpt-live` | [GPT-Live 1.1 主 WebSocket](https://developers.openai.com/api/docs/guides/voice-websockets)，双向 16 kHz Base64。没有逐块播完事件，消费进度依赖本地回放时钟或媒体端点回执，队列排空后才附估计字幕。参见[上下文与结案](https://developers.openai.com/api/docs/guides/live-conversations)及[客户端委派](https://developers.openai.com/api/docs/guides/live-delegation)。 |
 | `moss-live` | [MOSS-Live 1.1](https://platform.moss.cn/docs/reference/moss-live)，上行 16 kHz PCM，下行 48 kHz PCM。使用会话级记忆，逐块绑定 `run_id`、`turn_id` 与 `chunk_id`，按[播放回执协议](https://platform.moss.cn/docs/scenarios/moss-live)处理打断和截断文本。 |
 
-**交付边界** 动作结果区分生成、模拟消费、丢弃和回执计数。只按下行样本序号上报连续、半开区间 `[start, end)`，字幕均带估计标志。PCM 不经 PCS 传输。回复缓存上限为 12 秒和 256 块，观察队列上限为 8 项。每 50 个播放节拍提交一次自然边界，结案补齐尚未上报的区间，续租由 SDK 独立处理。模拟消费和服务端回执均不能证明有人听见或目标达成。
+**交付边界** 动作结果区分生成、消费、丢弃和回执计数。水位按供应商原始下行采样率 `output_rate` 计算，上报连续、半开区间 `[start, end)`，字幕均带估计标志。回复缓存上限为 12 秒和 256 块，观察队列上限为 8 项。每 50 个播放节拍提交一次自然边界，结案补齐尚未上报的区间，续租由 SDK 独立处理。模拟消费和服务端回执均不能证明有人听见或目标达成。
 
 ## 源码构建和确定性复测
 

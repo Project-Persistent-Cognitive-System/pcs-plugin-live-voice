@@ -22,6 +22,7 @@ enum Mode {
 pub(crate) struct Settings {
     provider: Mode,
     voice: Option<String>,
+    pub(crate) realtime: bool,
     input_pcm: Option<PathBuf>,
     credential_file: Option<PathBuf>,
     pub(crate) record_dir: Option<PathBuf>,
@@ -41,7 +42,9 @@ impl Settings {
                     "marin" | "pearl" | "halo" | "meridian" | "harema" | "shida" | "noeul"
                 )
         }) || settings.credential_file.is_some() == settings.replay()
-            || settings.input_pcm.is_some() == settings.replay()
+            || (!settings.realtime && settings.input_pcm.is_some() == settings.replay())
+            || (settings.realtime
+                && (settings.input_pcm.is_some() || settings.record_dir.is_some()))
             || settings.tail_ms.is_some_and(|ms| ms > 15_000)
             || [
                 &settings.input_pcm,
@@ -52,7 +55,7 @@ impl Settings {
             .flatten()
             .any(|p| !p.is_absolute())
         {
-            return Err("expected operator-selected absolute paths for live replay only".into());
+            return Err("invalid voice mode, credential or replay path".into());
         }
         Ok(settings)
     }
@@ -180,6 +183,27 @@ mod tests {
         ] {
             assert!(Settings::parse(args, false).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn realtime_requires_a_dedicated_credential_and_forbids_capture_or_replay() -> Result<()> {
+        let file = std::env::current_exe()?;
+        let live = json!({"provider":"gpt-live","credential_file":file,"realtime":true});
+        assert!(Settings::parse(live.clone(), false)?.realtime);
+        assert!(Settings::parse(live.clone(), true).is_err());
+        for key in ["input_pcm", "record_dir"] {
+            let mut mixed = live.clone();
+            mixed[key] = json!(file);
+            assert!(Settings::parse(mixed, false).is_err());
+        }
+        assert!(Settings::parse(json!({"provider":"moss-live","realtime":true}), false).is_err());
+        assert!(Settings::parse(
+            json!({"provider":"moss-live","credential_file":file}),
+            false
+        )
+        .is_err());
+        assert!(!Settings::parse(json!({}), true)?.realtime);
         Ok(())
     }
 

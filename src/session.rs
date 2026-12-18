@@ -3,7 +3,8 @@
 use crate::{
     config::{ReplaySource, Settings},
     fixture,
-    playback::ReplaySink,
+    media::{Input, Media},
+    playback::Playback,
     provider::{Decoder, Event, Projection, Provider},
     record::{Entry, Recorder},
     transcript::Transcript,
@@ -44,8 +45,16 @@ fn check(host: &impl Host) -> Result<()> {
     }
 }
 
-pub(crate) async fn run(host: impl Host, settings: Settings, task: &str) -> Result<Value> {
+pub(crate) async fn run(
+    host: impl Host,
+    settings: Settings,
+    task: &str,
+    media: Option<Media>,
+) -> Result<Value> {
     check(&host)?;
+    if settings.realtime != media.is_some() {
+        return Err("media binding mismatch".into());
+    }
     let (record, writer) = Recorder::open(settings.record_dir.as_deref(), task).await?;
     let (tx, mut rx) = mpsc::channel::<Observation>(8);
     let observer = host.clone();
@@ -65,18 +74,22 @@ pub(crate) async fn run(host: impl Host, settings: Settings, task: &str) -> Resu
         host: host.clone(),
         record,
         tx,
-        sink: ReplaySink::new(settings.provider()),
+        sink: Playback::new(settings.provider()),
         committed: 0,
         projections: Projection::default(),
     };
     let action = async move {
         // Validate the entire replay before creating a billable session.
-        let source = settings.source().await?;
+        let source = if settings.realtime {
+            None
+        } else {
+            Some(settings.source().await?)
+        };
         check(&session.host)?;
         if settings.replay() {
             let (client, server) = fixture::pair().await;
-            let peer = fixture::simulate(server, settings.provider());
-            let client = session.drive(client, &settings, source);
+            let peer = fixture::simulate(server, settings.provider(), settings.realtime);
+            let client = session.drive(client, &settings, source, media);
             tokio::pin!(client);
             // A yielding host is allowed to finish without opening another
             // effect. Drop the in-memory peer instead of sending a close frame.
@@ -102,7 +115,7 @@ pub(crate) async fn run(host: impl Host, settings: Settings, task: &str) -> Resu
             )
             .await?
             .map_err(|_| "live WebSocket handshake failed")?;
-            session.drive(socket, &settings, source).await
+            session.drive(socket, &settings, source, media).await
         }
     };
     tokio::select! {
@@ -121,7 +134,7 @@ struct LiveSession<H> {
     host: H,
     record: Recorder,
     tx: mpsc::Sender<Observation>,
-    sink: ReplaySink,
+    sink: Playback,
     committed: u64,
     projections: Projection,
 }
@@ -195,7 +208,8 @@ impl<H: Host> LiveSession<H> {
         mut self,
         mut ws: WebSocketStream<T>,
         settings: &Settings,
-        mut source: ReplaySource,
+        mut source: Option<ReplaySource>,
+        mut media: Option<Media>,
     ) -> Result<Value> {
         let provider = self.provider;
         let mut decoder = Decoder::new(provider);
@@ -219,6 +233,10 @@ impl<H: Host> LiveSession<H> {
                 Message::text(r#"{"action":"mic_state","enabled":true}"#),
             )
             .await?;
+        }
+        if let Some(stream) = &media {
+            check(&self.host)?;
+            stream.ready()?;
         }
         self.record.record(Entry::Audit(
             json!({"event":"start","sample_rate":provider.rate(),
@@ -254,7 +272,14 @@ impl<H: Host> LiveSession<H> {
                         _ if closing.is_some() => None,
                         Event::Audio(bytes,id) => { self.sink.enqueue(bytes,id)?; None }
                         Event::Done(id) => self.sink.done(id)?,
-                        Event::Stop(id) => self.sink.stop(id),
+                        Event::Stop(id) => {
+                            let affected = self.sink.head_matches(&id) || self.sink.drained();
+                            let ack = self.sink.stop(id);
+                            if affected && ack.is_some() {
+                                if let Some(stream) = &mut media { stream.flush()?; }
+                            }
+                            ack
+                        }
                         Event::Interrupted(id,caption) => { self.sink.interrupted(id,caption); None }
                         Event::Output(id,caption) => { self.sink.transcript(provider,id,caption)?; None }
                         Event::InputDelta(delta) => { text.delta(&delta,tick); None }
@@ -274,6 +299,26 @@ impl<H: Host> LiveSession<H> {
                         send(&mut ws,&self.host,Message::text(ack.to_string())).await?;
                     }
                 }
+                event = Media::receive(&mut media), if closing.is_none() => {
+                    check(&self.host)?;
+                    match event? {
+                        Input::Pcm(bytes) => {
+                            send(&mut ws, &self.host, provider.input(bytes)).await?;
+                            frames += 1;
+                        }
+                        Input::Consumed(n) => {
+                            for ack in self.sink.consume(n, |_| Ok(()))? {
+                                send(&mut ws, &self.host, Message::text(ack.to_string())).await?;
+                            }
+                        }
+                        Input::Closed => {
+                            self.sink.discard_pending();
+                            eof = Some(Instant::now());
+                            send(&mut ws,&self.host,provider.close()).await?;
+                            closing = Some(Instant::now()+Duration::from_secs(5));
+                        }
+                    }
+                }
                 update = changes.update(), if closing.is_none() && tick >= next_update => {
                     // A burst coalesces on the SDK watch, at most five pushes per second.
                     next_update = tick + 10;
@@ -285,7 +330,9 @@ impl<H: Host> LiveSession<H> {
                     if let Some(at) = closing {
                         if Instant::now() >= at { return Err("missing session.closed".into()); }
                         continue;
-                    } else if let Some(frame) = source.next() {
+                    } else if let Some(stream) = &mut media {
+                        stream.tick(provider,&self.sink)?;
+                    } else if let Some(frame) = source.as_mut().and_then(ReplaySource::next) {
                         send(&mut ws,&self.host,provider.input(frame)).await?;
                         frames += 1;
                     } else {
@@ -297,13 +344,15 @@ impl<H: Host> LiveSession<H> {
                         }
                     }
                     if let Some(phrase) = text.phrase(tick,false) { self.observe(phrase); }
-                    let acks = self.sink.tick(|bytes| {
-                        check(&self.host)?;
-                        self.record.record(Entry::Samples(bytes))
-                    })?;
-                    for ack in acks {
-                        self.record.record(Entry::Audit(ack.clone()))?;
-                        send(&mut ws,&self.host,Message::text(ack.to_string())).await?;
+                    if media.is_none() {
+                        let acks = self.sink.tick(|bytes| {
+                            check(&self.host)?;
+                            self.record.record(Entry::Samples(bytes))
+                        })?;
+                        for ack in acks {
+                            self.record.record(Entry::Audit(ack.clone()))?;
+                            send(&mut ws,&self.host,Message::text(ack.to_string())).await?;
+                        }
                     }
                     if tick % 50 == 0 && closing.is_none() {
                         self.report().await?;
@@ -324,7 +373,8 @@ impl<H: Host> LiveSession<H> {
         }
         let summary = json!({"fixture":settings.replay(),"yielded":yielded,"input_frames":frames,
             "input_complete":eof.is_some(),"provider_usage_ms":usage_ms,
-            "output_rate":provider.rate(),"samples":self.sink.ledger,"evidence":"simulated"});
+            "output_rate":provider.rate(),"samples":self.sink.ledger,
+            "evidence":if !settings.realtime {"simulated"} else if self.sink.ledger.consumed>0 {"endpoint_acknowledged"} else {"none"}});
         self.record
             .record(Entry::Audit(json!({"event":"finish","summary":summary})))?;
         Ok(summary)
