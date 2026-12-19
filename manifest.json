@@ -11,7 +11,16 @@
     "type":"object",
     "properties":{
       "provider":{"type":"string","default":"replay-moss","enum":["replay-moss","replay-gpt","moss-live","gpt-live"]},
-      "voice":{"type":"string","default":"marin","enum":["marin","pearl","halo","meridian","harema","shida","noeul"]},
+      "voice":{"type":"string","default":"marin","enum":[
+        "marin","bailin","tanyang","pearl","halo","meridian","harema","shida","noeul",
+        "aabha","alloy","ash","ballad","beacon","bossa","brise","calandria","cedar","cinder",
+        "compas","coral","delta","destello","echo","flitz","gleam","hornero","juni","lino",
+        "luciernaga","nader","nira","nuri","orkun","quartz","ripple","sage","sandeul",
+        "senda","shimmer","sillage","stone","tempo","verse","vesper","willow","yaz","yomna"
+      ]},
+      "gpt_voice_id":{"type":"string","maxLength":128},
+      "moss_voice":{"type":"string","default":"服务默认","enum":["服务默认","暖暖","沐沐"]},
+      "moss_voice_id":{"type":"string","maxLength":256},
       "realtime":{"type":"boolean","default":false},
       "tail_ms":{"type":"integer","minimum":0,"maximum":15000},
       "credential_file":{"type":"string"},
@@ -39,7 +48,10 @@
         {"title":"运行模式","fields":[
           {"key":"provider","widget":"provider-picker","label":"语音服务","source":"private","help":"离线服务只生成模拟回复。云端服务会接收所选音频和获准的上下文。"},
           {"key":"realtime","widget":"switch","label":"实时媒体端口","help":"开启后仅接受宿主授权的双向会话。请先移除录音文件，实时模式禁止录制。关闭时使用合成输入或云端文件回放。"},
-          {"key":"voice","widget":"voice-picker","label":"GPT 音色","visible_if":{"field":"provider","in":["replay-gpt","gpt-live"]},"help":"回放只核对协议，不合成所选音色。"}
+          {"key":"voice","widget":"voice-picker","label":"GPT 音色","visible_if":{"field":"provider","in":["replay-gpt","gpt-live"]},"help":"普通话可试 bailin（女声）或 tanyang（男声）。新会话生效，离线回放只校验协议。"},
+          {"key":"gpt_voice_id","widget":"text","label":"GPT 自定义音色 ID（可选）","visible_if":{"field":"provider","in":["replay-gpt","gpt-live"]},"help":"填写当前 OpenAI 项目已授权的 voice_… ID 将覆盖上方选择。清空后恢复内置音色。"},
+          {"key":"moss_voice","widget":"voice-picker","label":"MOSS 音色","visible_if":{"field":"provider","in":["replay-moss","moss-live"]},"help":"暖暖为女声，沐沐为男声。服务默认不发送切换请求。新会话生效，离线回放只校验协议。"},
+          {"key":"moss_voice_id","widget":"text","label":"MOSS 音色 ID（可选）","visible_if":{"field":"provider","in":["replay-moss","moss-live"]},"help":"填写当前账号音色库中的 ID 将覆盖上方选择。请使用音色 ID，不要填名称、密钥或音频路径。清空后恢复上方选择。"}
         ]},
         {"title":"回放时序","fields":[
           {"key":"tail_ms","widget":"number","label":"尾静音（毫秒）","visible_if":{"field":"realtime","equals":false},"help":"留空使用模式默认值，离线 100 毫秒，云端 4000 毫秒。"}

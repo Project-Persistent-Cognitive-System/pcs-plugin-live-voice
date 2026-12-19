@@ -1,6 +1,9 @@
 //! Local deterministic WebSocket peer. Both sides exchange the actual vendor
 //! dialect over a bounded in-memory duplex stream, without a listener or key.
-use crate::{config::tone, provider::Provider};
+use crate::{
+    config::{tone, Settings, Voice},
+    provider::Provider,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{SinkExt, StreamExt};
 use pcs_plugin_sdk::Result;
@@ -25,17 +28,45 @@ async fn event(ws: &mut Socket, value: Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn simulate(mut ws: Socket, provider: Provider, realtime: bool) -> Result<()> {
+pub(crate) async fn simulate(mut ws: Socket, settings: &Settings) -> Result<()> {
+    let provider = settings.provider();
+    let realtime = settings.realtime;
     let first: Value = serde_json::from_str(ws.next().await.ok_or("missing start")??.to_text()?)?;
-    match provider {
-        Provider::Gpt if first["type"] == "session.start"
-            && first["session"]["audio"]["format"]["rate"] == 16000
-            && first["session"]["delegation"]["type"] == "client" =>
-            event(&mut ws,json!({"type":"session.started","session":{"delegation":{"type":"client"}}})).await?,
-        Provider::Moss if first["action"] == "attach_session"
-            && first["delegation"]["type"] == "client" =>
-            event(&mut ws,json!({"action":"session_attached","data":{"delegation":"client","memory_scope":"session"}})).await?,
-        _ => return Err("fixture start mismatch".into()),
+    match &settings.voice {
+        Voice::Moss(id) => {
+            if first["action"] != "attach_session"
+                || first["delegation"]["type"] != "client"
+                || first["memory_scope"] != "session"
+                || first.get("voice_name").is_some()
+            {
+                return Err("fixture MOSS attachment mismatch".into());
+            }
+            event(&mut ws,json!({"action":"session_attached","data":{"delegation":"client","memory_scope":"session"}})).await?;
+            if let Some(id) = id {
+                let msg = ws.next().await.ok_or("missing voice selection")??;
+                let change: Value = serde_json::from_str(msg.to_text()?)?;
+                if change != json!({"action":"change_voice","voice_name":id}) {
+                    return Err("fixture MOSS voice mismatch".into());
+                }
+                event(
+                    &mut ws,
+                    json!({"action":"voice_changed","data":{"name":id}}),
+                )
+                .await?;
+            }
+        }
+        voice => {
+            let output = &first["session"]["audio"]["output"]["voice"];
+            if first["type"] != "session.start"
+                || first["session"]["audio"]["format"]["rate"] != 16000
+                || first["session"]["delegation"]["type"] != "client"
+                || !matches!(voice, Voice::GptBuiltin(name) if output == name)
+                    && !matches!(voice, Voice::GptCustom(id) if *output == json!({"id":id}))
+            {
+                return Err("fixture GPT start mismatch".into());
+            }
+            event(&mut ws,json!({"type":"session.started","session":{"delegation":{"type":"client"},"audio":{"output":{"voice":output}}}})).await?;
+        }
     }
     let mut enabled = provider == Provider::Gpt;
     let mut frames = 0;

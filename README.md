@@ -33,7 +33,19 @@ python -B $cli --config $cfg list
 
 ## 受管设置与音色
 
-通过委托人鉴权后，可在 `/api/v1/plugins/instances/voice/settings` 读取并修改此实例的配置。插件清单将运行模式、音色和尾静音放在会话页，将云端所需凭据和回放文件放在输入页。GPT 模式可设置 `voice`，默认 `marin`，允许值参考 [GPT-Live 的会话音色选项](https://developers.openai.com/api/docs/guides/live-conversations#voice-options) 中清单列出的子集。离线回放只验证请求结构，无法验证云端声音。
+通过委托人鉴权后，在 WebUI 的插件实例设置 → 语音会话 → 运行模式选择服务与音色。也可写入 CLI 设置文件或访问 `/api/v1/plugins/instances/voice/settings`。每家服务有独立下拉框和可选 ID。**ID 优先，清空 ID 后恢复下拉选择**。仅填写当前服务的字段，保存后在新会话生效。离线模式验证相同的请求与回执，不合成所选人声。
+
+| 服务 | 下拉选择 | 已获授权的其他音色 |
+|---|---|---|
+| GPT-Live 1.1 | `voice` 默认 `marin`，普通话可试 `bailin` 或 `tanyang`。可选名称见[清单](manifest.json)与[语言和口音表](https://developers.openai.com/api/docs/guides/live-conversations#voice-options) | `gpt_voice_id` 填当前 OpenAI 项目的[自定义音色 ID](https://developers.openai.com/api/docs/guides/custom-voices)，形如 `voice_123`，最多 128 个字符 |
+| MOSS-Live 1.1 | `moss_voice` 可选 `服务默认`、`暖暖`（女声）、`沐沐`（男声）。未配置时保留服务默认 | `moss_voice_id` 填账号[音色列表](https://platform.moss.cn/docs/reference/voices-list)返回的 `data[].id`，最多 256 个字符。显示名称与 ID 不通用 |
+
+两个 ID 字段接受 ASCII 字母、数字、下划线和连字符。请勿填写 API 密钥、路径、网址或录音。音色注册、授权和素材许可由服务商单独管理。插件不注册音色，不会把 `input_pcm` 当作音色样本。
+
+- [GPT 主 WebSocket](https://developers.openai.com/api/reference/resources/live/primary-websocket) 在首帧 `session.start.session.audio.output.voice` 中使用内置名称字符串或自定义对象 `{"id":"voice_123"}`。若 `session.started` 回显音色且不匹配则终止。
+- [MOSS 实时会话](https://platform.moss.cn/docs/reference/moss-live/) 在 `session_attached` 后才发送 `{"action":"change_voice","voice_name":"<ID>"}`，等待 `voice_changed.data.name` 与 ID 一致后再投影与启用音频。两种预设映射到官方 ID，服务默认省略切换。确认失败或握手超时即停止，不回退成其他音色。
+
+离线设置示例分别为 `{"provider":"replay-gpt","voice":"bailin"}`、`{"provider":"replay-moss","moss_voice":"暖暖"}`。使用自定义 ID 时无需同时指定下拉值。
 
 可通过控制面上传插件专用密钥与单声道 16 kHz PCM16LE（至多 10 MiB），用返回的引用分别填写 `credential_file` 和 `input_pcm`。更换供应商需更换密钥。上传不会启动语音会话。确认保存才切换实例代次，保存后请核对实际状态。离线实例拒绝激活云端模式。CLI 设置中的本地路径保留在本机，控制面不能选择路径或调整 `record_dir`。
 
@@ -53,6 +65,7 @@ python -B $cli --config $cfg list
 ```json
 {
   "provider": "moss-live",
+  "moss_voice": "暖暖",
   "input_pcm": "D:/audio/meeting.s16le",
   "credential_file": "D:/secrets/moss-key.txt",
   "tail_ms": 4000

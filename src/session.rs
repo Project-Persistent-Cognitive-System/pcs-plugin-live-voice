@@ -1,7 +1,7 @@
 //! A single action owns the session and all futures. Cancelling it also drops
 //! any pending WebSocket write, audio queue and connection. No autonomous retry.
 use crate::{
-    config::{ReplaySource, Settings},
+    config::{ReplaySource, Settings, Voice},
     fixture,
     media::{Input, Media},
     playback::Playback,
@@ -88,7 +88,7 @@ pub(crate) async fn run(
         check(&session.host)?;
         if settings.replay() {
             let (client, server) = fixture::pair().await;
-            let peer = fixture::simulate(server, settings.provider(), settings.realtime);
+            let peer = fixture::simulate(server, &settings);
             let client = session.drive(client, &settings, source, media);
             tokio::pin!(client);
             // A yielding host is allowed to finish without opening another
@@ -147,6 +147,43 @@ async fn send<T: AsyncRead + AsyncWrite + Unpin>(
     check(host)?;
     timeout(Duration::from_secs(1), ws.send(msg)).await??;
     Ok(())
+}
+
+/// Bound the entire handshake, including any provider-specific voice round trip.
+/// No projection, microphone, media readiness or playback before it completes.
+pub(crate) async fn startup<T: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<T>,
+    host: &impl Host,
+    settings: &Settings,
+) -> Result<Decoder> {
+    send(ws, host, settings.voice.start()).await?;
+    let mut decoder = Decoder::new(settings.provider());
+    timeout(Duration::from_secs(8), async {
+        let mut changing = false;
+        loop {
+            let event = decoder.decode(ws.next().await.ok_or("disconnected during startup")??)?;
+            check(host)?;
+            match event {
+                Event::Ignore => continue,
+                Event::Ready(voice) if !changing => {
+                    let Some(command) = settings.voice.after_start(voice)? else {
+                        break;
+                    };
+                    send(ws, host, command).await?;
+                    changing = true;
+                }
+                Event::VoiceChanged(actual) if changing => {
+                    if !matches!(&settings.voice, Voice::Moss(Some(expected)) if *expected == actual) {
+                        return Err("MOSS voice confirmation mismatch".into());
+                    }
+                    break;
+                }
+                _ => return Err("unexpected event during voice startup".into()),
+            }
+        }
+        Ok(decoder)
+    })
+    .await?
 }
 
 impl<H: Host> LiveSession<H> {
@@ -212,19 +249,8 @@ impl<H: Host> LiveSession<H> {
         mut media: Option<Media>,
     ) -> Result<Value> {
         let provider = self.provider;
-        let mut decoder = Decoder::new(provider);
+        let mut decoder = startup(&mut ws, &self.host, settings).await?;
         let mut text = Transcript::default();
-        send(&mut ws, &self.host, provider.start(settings.voice())).await?;
-        timeout(Duration::from_secs(8), async {
-            loop {
-                match decoder.decode(ws.next().await.ok_or("disconnected during startup")??)? {
-                    Event::Ready => return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(()),
-                    Event::Ignore => continue,
-                    _ => return Err("input before session startup".into()),
-                }
-            }
-        })
-        .await??;
         self.project(&mut ws, self.host.current()).await?;
         if provider == Provider::Moss {
             send(
@@ -270,6 +296,9 @@ impl<H: Host> LiveSession<H> {
                             break;
                         }
                         _ if closing.is_some() => None,
+                        Event::Ready(_) | Event::VoiceChanged(_) => {
+                            return Err("unexpected provider session or voice change".into());
+                        }
                         Event::Audio(bytes,id) => { self.sink.enqueue(bytes,id)?; None }
                         Event::Done(id) => self.sink.done(id)?,
                         Event::Stop(id) => {
