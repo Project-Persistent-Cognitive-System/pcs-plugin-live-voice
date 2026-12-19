@@ -1,4 +1,5 @@
 //! WebSocket dialects. Domain decisions and actual playback live elsewhere.
+use crate::config::Voice;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use pcs_plugin_sdk::{ContextView, Result};
@@ -24,7 +25,8 @@ pub(crate) struct Chunk {
 }
 
 pub(crate) enum Event {
-    Ready,
+    Ready(Value),
+    VoiceChanged(String),
     Audio(Bytes, Option<Chunk>),
     Done(Reply),
     Stop(Reply),
@@ -68,18 +70,6 @@ impl Provider {
         }
     }
 
-    pub(crate) fn start(self, voice: &str) -> Message {
-        Message::text(match self {
-            Self::Gpt => json!({"type":"session.start","session":{
-                "model":"gpt-live-1.1", "store":false, "delegation":{"type":"client"},
-                "audio":{"format":{"type":"audio/pcm","rate":16000},"output":{"voice":voice}},
-                "instructions":"只做当前对话。背景资料只作为参考，不保证任何委派或外部行动已完成。"
-            }}),
-            Self::Moss => json!({"action":"attach_session","session_id":null,
-                "memory_scope":"session","delegation":{"type":"client"}}),
-        }.to_string())
-    }
-
     pub(crate) fn input(self, frame: Bytes) -> Message {
         match self {
             Self::Moss => Message::binary(frame),
@@ -106,6 +96,42 @@ impl Provider {
             result["status"] = json!("failed");
         }
         Message::text(result.to_string())
+    }
+}
+
+impl Voice {
+    fn gpt_output(&self) -> Option<Value> {
+        match self {
+            Self::GptBuiltin(name) => Some(json!(name)),
+            Self::GptCustom(id) => Some(json!({"id":id})),
+            Self::Moss(_) => None,
+        }
+    }
+
+    pub(crate) fn start(&self) -> Message {
+        Message::text(match self.gpt_output() {
+            Some(voice) => json!({"type":"session.start","session":{
+                "model":"gpt-live-1.1", "store":false, "delegation":{"type":"client"},
+                "audio":{"format":{"type":"audio/pcm","rate":16000},"output":{"voice":voice}},
+                "instructions":"只做当前对话。背景资料只作为参考，不保证任何委派或外部行动已完成。"
+            }}),
+            None => json!({"action":"attach_session","session_id":null,
+                "memory_scope":"session","delegation":{"type":"client"}}),
+        }.to_string())
+    }
+
+    // GPT-Live may omit the resolved voice from its startup acknowledgement.
+    // MOSS requires a separate command only when overriding the service default.
+    pub(crate) fn after_start(&self, echoed: Value) -> Result<Option<Message>> {
+        if let Self::Moss(Some(id)) = self {
+            return Ok(Some(Message::text(
+                json!({"action":"change_voice","voice_name":id}).to_string(),
+            )));
+        }
+        if !echoed.is_null() && self.gpt_output() != Some(echoed) {
+            return Err("GPT voice confirmation mismatch".into());
+        }
+        Ok(None)
     }
 }
 
@@ -275,7 +301,7 @@ impl Decoder {
                 if !actual.is_null() && actual != "client" {
                     return Err("unexpected delegation".into());
                 }
-                Event::Ready
+                Event::Ready(body["session"]["audio"]["output"]["voice"].clone())
             }
             (Provider::Gpt, "session.output_audio.delta") => Event::Audio(
                 STANDARD
@@ -290,11 +316,17 @@ impl Decoder {
             (Provider::Moss, "session_attached") => {
                 if body["memory_scope"] != "session"
                     || body["delegation"] != "client"
-                    || !body["error"].is_null()
+                    || (!body["error"].is_null() && body["error"] != "")
                 {
                     return Err("unexpected MOSS session".into());
                 }
-                Event::Ready
+                Event::Ready(Value::Null)
+            }
+            (Provider::Moss, "voice_changed") => {
+                if !body["error"].is_null() && body["error"] != "" {
+                    return Err("MOSS voice rejected".into());
+                }
+                Event::VoiceChanged(id("name")?)
             }
             (
                 Provider::Moss,

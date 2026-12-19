@@ -1,6 +1,9 @@
 //! Local deterministic WebSocket peer. Both sides exchange the actual vendor
 //! dialect over a bounded in-memory duplex stream, without a listener or key.
-use crate::{config::tone, provider::Provider};
+use crate::{
+    config::{tone, Settings, Voice},
+    provider::Provider,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{SinkExt, StreamExt};
 use pcs_plugin_sdk::Result;
@@ -25,17 +28,45 @@ async fn event(ws: &mut Socket, value: Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn simulate(mut ws: Socket, provider: Provider) -> Result<()> {
+pub(crate) async fn simulate(mut ws: Socket, settings: &Settings) -> Result<()> {
+    let provider = settings.provider();
+    let realtime = settings.realtime;
     let first: Value = serde_json::from_str(ws.next().await.ok_or("missing start")??.to_text()?)?;
-    match provider {
-        Provider::Gpt if first["type"] == "session.start"
-            && first["session"]["audio"]["format"]["rate"] == 16000
-            && first["session"]["delegation"]["type"] == "client" =>
-            event(&mut ws,json!({"type":"session.started","session":{"delegation":{"type":"client"}}})).await?,
-        Provider::Moss if first["action"] == "attach_session"
-            && first["delegation"]["type"] == "client" =>
-            event(&mut ws,json!({"action":"session_attached","data":{"delegation":"client","memory_scope":"session"}})).await?,
-        _ => return Err("fixture start mismatch".into()),
+    match &settings.voice {
+        Voice::Moss(id) => {
+            if first["action"] != "attach_session"
+                || first["delegation"]["type"] != "client"
+                || first["memory_scope"] != "session"
+                || first.get("voice_name").is_some()
+            {
+                return Err("fixture MOSS attachment mismatch".into());
+            }
+            event(&mut ws,json!({"action":"session_attached","data":{"delegation":"client","memory_scope":"session"}})).await?;
+            if let Some(id) = id {
+                let msg = ws.next().await.ok_or("missing voice selection")??;
+                let change: Value = serde_json::from_str(msg.to_text()?)?;
+                if change != json!({"action":"change_voice","voice_name":id}) {
+                    return Err("fixture MOSS voice mismatch".into());
+                }
+                event(
+                    &mut ws,
+                    json!({"action":"voice_changed","data":{"name":id}}),
+                )
+                .await?;
+            }
+        }
+        voice => {
+            let output = &first["session"]["audio"]["output"]["voice"];
+            if first["type"] != "session.start"
+                || first["session"]["audio"]["format"]["rate"] != 16000
+                || first["session"]["delegation"]["type"] != "client"
+                || !matches!(voice, Voice::GptBuiltin(name) if output == name)
+                    && !matches!(voice, Voice::GptCustom(id) if *output == json!({"id":id}))
+            {
+                return Err("fixture GPT start mismatch".into());
+            }
+            event(&mut ws,json!({"type":"session.started","session":{"delegation":{"type":"client"},"audio":{"output":{"voice":output}}}})).await?;
+        }
     }
     let mut enabled = provider == Provider::Gpt;
     let mut frames = 0;
@@ -59,15 +90,18 @@ pub(crate) async fn simulate(mut ws: Socket, provider: Provider) -> Result<()> {
                     continue;
                 }
                 "session.close" => {
-                    if frames < 60
-                        || !declined
-                        || (provider == Provider::Moss
-                            && ack
-                                != [
-                                    "playback.chunk.completed",
-                                    "playback.completed",
-                                    "playback.stopped",
-                                ])
+                    // A remote party can leave at any time, even without
+                    // confirming a single frame. File replay is deterministic.
+                    if !realtime
+                        && (frames < 60
+                            || !declined
+                            || (provider == Provider::Moss
+                                && ack
+                                    != [
+                                        "playback.chunk.completed",
+                                        "playback.completed",
+                                        "playback.stopped",
+                                    ]))
                     {
                         return Err("incomplete offline scenario".into());
                     }
@@ -104,7 +138,7 @@ pub(crate) async fn simulate(mut ws: Socket, provider: Provider) -> Result<()> {
                         let millis = object["played_audio_ms"]
                             .as_u64()
                             .ok_or("missing partial progress")?;
-                        if millis == 0 || millis >= 400 {
+                        if (!realtime && millis == 0) || millis >= 400 {
                             return Err("bad partial head".into());
                         }
                         event(
@@ -120,7 +154,8 @@ pub(crate) async fn simulate(mut ws: Socket, provider: Provider) -> Result<()> {
                 _ => return Err("unrecognized fixture request".into()),
             }
         };
-        if !enabled || audio.len() > 640 || audio.len() % 2 != 0 {
+        if !enabled || audio.len() > 640 || audio.len() % 2 != 0 || (realtime && audio.len() != 640)
+        {
             return Err("bad replay input".into());
         }
         frames += 1;
@@ -139,6 +174,8 @@ pub(crate) async fn simulate(mut ws: Socket, provider: Provider) -> Result<()> {
                     json!({"type":"session.output_transcript.delta","delta":"回放测试。"}),
                 )
                 .await?;
+                // A synthetic response only. Never reflect the caller's
+                // private PCM, even while exercising the transport offline.
                 event(&mut ws,json!({"type":"session.output_audio.delta","delta":STANDARD.encode(tone(16000,200))})).await?;
             }
             (Provider::Moss, 2 | 3) => {

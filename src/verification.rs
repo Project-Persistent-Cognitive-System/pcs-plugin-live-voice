@@ -1,10 +1,14 @@
 //! Real WebSocket frames and replay clock, no external network or devices.
 use crate::{
-    config::Settings,
+    config::{tone, Settings},
+    fixture,
+    media::{Media, CHANNEL},
     provider::{Decoder, Event, Projection, Provider},
-    session::{run, Host},
+    session::{run, startup, Host},
 };
-use pcs_plugin_sdk::{ContextView, Observation, Result};
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use pcs_plugin_sdk::{ContextView, Observation, Port, Result};
 use serde_json::{json, Value};
 use std::{
     sync::{
@@ -14,7 +18,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, Notify},
+    sync::{broadcast, mpsc, Mutex, Notify},
     time::{sleep, timeout},
 };
 use tokio_tungstenite::tungstenite::Message;
@@ -106,7 +110,7 @@ async fn projected_memory_then_boundary_revision_reach_the_same_stream() -> Resu
         ..Default::default()
     };
     let settings = Settings::parse(json!({"provider":"replay-gpt"}), true)?;
-    let summary = run(host.clone(), settings, "aaaa").await?;
+    let summary = run(host.clone(), settings, "aaaa", None).await?;
     let ranges = host.state.ranges.lock().await;
     assert_eq!(summary["input_frames"], 65);
     assert_eq!(ranges.len(), 2);
@@ -127,7 +131,7 @@ async fn replay(provider: &str, denied: bool) -> Result<()> {
     };
     let summary = timeout(
         Duration::from_secs(6),
-        run(host.clone(), settings, "aaaaaaaa"),
+        run(host.clone(), settings, "aaaaaaaa", None),
     )
     .await??;
     let count = summary["samples"]["consumed"]
@@ -176,12 +180,339 @@ async fn both_websocket_dialects_consume_while_receiving_and_can_be_ignored() ->
 }
 
 #[tokio::test]
+async fn voice_handshake_rejects_fallback_out_of_order_and_failed_receipts() -> Result<()> {
+    let host = TestHost::default();
+    let settings = Settings::parse(
+        json!({"provider":"replay-moss","moss_voice_id":"chosen-id"}),
+        true,
+    )?;
+    let attached = json!({"action":"session_attached","data":{"memory_scope":"session","delegation":"client","error":""}});
+    for (early, response) in [
+        (
+            true,
+            json!({"action":"voice_changed","data":{"name":"chosen-id"}}),
+        ),
+        (
+            false,
+            json!({"action":"voice_changed","data":{"name":"another-id"}}),
+        ),
+        (
+            false,
+            json!({"action":"voice_changed","data":{"name":"chosen-id","error":"denied"}}),
+        ),
+        (false, json!({"action":"voice_changed","data":{}})),
+        (
+            false,
+            json!({"action":"error","data":{"error":{"message":"secret"}}}),
+        ),
+        (false, attached.clone()),
+    ] {
+        let (mut ws, mut peer) = fixture::pair().await;
+        let server = async {
+            peer.next().await.ok_or("missing attachment")??;
+            if !early {
+                peer.send(Message::text(attached.to_string())).await?;
+                let msg = peer.next().await.ok_or("no selection")??;
+                let command: Value = serde_json::from_str(msg.to_text()?)?;
+                assert_eq!(
+                    command,
+                    json!({"action":"change_voice","voice_name":"chosen-id"})
+                );
+            }
+            peer.send(Message::text(response.to_string())).await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let (result, sent) = timeout(Duration::from_secs(2), async {
+            tokio::join!(startup(&mut ws, &host, &settings), server)
+        })
+        .await?;
+        sent?;
+        let error = result.err().ok_or("invalid receipt accepted")?.to_string();
+        assert!(!error.contains("chosen-id") && !error.contains("secret"));
+    }
+    let settings = Settings::parse(json!({"provider":"replay-gpt","voice":"bailin"}), true)?;
+    let (mut ws, mut peer) = fixture::pair().await;
+    peer.send(Message::text(
+        json!({"type":"session.started","session":{"audio":{"output":{"voice":"marin"}}}})
+            .to_string(),
+    ))
+    .await?;
+    assert!(startup(&mut ws, &host, &settings).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn moss_waits_for_confirmation_before_returning_ready() -> Result<()> {
+    let settings = Settings::parse(json!({"provider":"replay-moss","moss_voice":"暖暖"}), true)?;
+    let (mut ws, mut peer) = fixture::pair().await;
+    let host = TestHost::default();
+    let handshake = startup(&mut ws, &host, &settings);
+    tokio::pin!(handshake);
+    let pending = async {
+        peer.next().await.ok_or("missing attach")??;
+        peer.send(Message::text(r#"{"action":"session_attached","data":{"memory_scope":"session","delegation":"client"}}"#)).await?;
+        let command = peer.next().await.ok_or("no voice request")??;
+        let command: Value = serde_json::from_str(command.to_text()?)?;
+        assert_eq!(
+            command["voice_name"],
+            "6c3152b1-1d4f-4e49-ade3-09f447712fec"
+        );
+        assert!(timeout(Duration::from_millis(25), peer.next())
+            .await
+            .is_err());
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    tokio::select! {
+        _ = &mut handshake => return Err("premature readiness".into()),
+        result = timeout(Duration::from_secs(2), pending) => result??,
+    }
+    peer.send(Message::text(
+        r#"{"action":"voice_changed","data":{"name":"6c3152b1-1d4f-4e49-ade3-09f447712fec"}}"#,
+    ))
+    .await?;
+    timeout(Duration::from_secs(2), handshake).await??;
+    Ok(())
+}
+
+const SESSION: &str = "offline-synthetic-session";
+
+struct Endpoint {
+    tx: broadcast::Sender<Port>,
+    rx: mpsc::Receiver<Port>,
+}
+
+impl Endpoint {
+    fn pair() -> (Self, Media) {
+        let (incoming, rx) = broadcast::channel(32);
+        let (tx, outgoing) = mpsc::channel(4);
+        let media = Media::new(SESSION, rx, move |port| {
+            tx.try_send(port).map_err(|_| "test endpoint full")?;
+            Ok(())
+        });
+        (
+            Self {
+                tx: incoming,
+                rx: outgoing,
+            },
+            media,
+        )
+    }
+
+    fn send(&self, header: Value, data: Bytes) -> Result<()> {
+        self.tx
+            .send(Port {
+                channel: CHANNEL.into(),
+                id: 0,
+                json: serde_json::to_vec(&header)?.into(),
+                data,
+            })
+            .map_err(|_| "media receiver dropped")?;
+        Ok(())
+    }
+
+    fn input(&self, seq: u64) -> Result<()> {
+        self.send(
+            json!({"op":"pcm","session":SESSION,"seq":seq}),
+            tone(16_000, 20),
+        )
+    }
+
+    fn confirm(&self, seq: u64) -> Result<()> {
+        self.send(
+            json!({"op":"consumed","session":SESSION,"seq":seq}),
+            Bytes::new(),
+        )
+    }
+
+    async fn expect(&mut self, op: &str, seq: Option<u64>) -> Result<Bytes> {
+        let frame = timeout(Duration::from_secs(2), self.rx.recv())
+            .await?
+            .ok_or("missing media frame")?;
+        assert_eq!(frame.channel, CHANNEL);
+        assert_eq!(frame.id, 0);
+        let mut expected = json!({"op":op,"session":SESSION});
+        if let Some(seq) = seq {
+            expected["seq"] = json!(seq);
+            assert_eq!(frame.data.len(), 640);
+            assert!(frame.data.iter().any(|n| *n != 0));
+        } else {
+            assert!(frame.data.is_empty());
+        }
+        assert_eq!(serde_json::from_slice::<Value>(&frame.json)?, expected);
+        Ok(frame.data)
+    }
+}
+
+async fn duplex(provider: &str) -> Result<()> {
+    let (mut peer, media) = Endpoint::pair();
+    let moss = provider == "replay-moss";
+    let settings = Settings::parse(
+        if moss {
+            json!({"provider":provider,"realtime":true,"moss_voice_id":"test-moss-id"})
+        } else {
+            json!({"provider":provider,"realtime":true,"gpt_voice_id":"voice_test"})
+        },
+        true,
+    )?;
+    let host = TestHost::default();
+    let remote = async {
+        peer.expect("ready", None).await?;
+        peer.send(json!({"op":"closed","session":"other-party"}), Bytes::new())?;
+        for n in 1..=6 {
+            peer.input(n)?;
+        }
+        peer.input(6)?; // duplicate upstream frame cannot provoke another reply
+        for n in 1..=6 {
+            let data = peer.expect("pcm", Some(n)).await?;
+            if n == 1 && !moss {
+                assert_eq!(data, tone(16000, 20));
+            }
+            if n % 2 == 0 {
+                peer.confirm(n)?;
+                peer.confirm(n - 1)?;
+                peer.confirm(n - 1)?;
+            }
+        }
+        for n in 7..=24 {
+            peer.input(n)?;
+        }
+        for n in 7..=9 {
+            peer.expect("pcm", Some(n)).await?;
+        }
+        // A gap in acknowledgements stalls the prefix and fills the window.
+        peer.confirm(9)?;
+        peer.confirm(8)?;
+        assert!(timeout(Duration::from_millis(65), peer.rx.recv())
+            .await
+            .is_err());
+        if moss {
+            for n in 25..=28 {
+                peer.input(n)?;
+            }
+            peer.expect("flush", None).await?;
+            peer.confirm(7)?; // a stale receipt after barge-in
+        }
+        peer.send(json!({"op":"closed","session":SESSION}), Bytes::new())
+    };
+    let (summary, ()) = tokio::try_join!(run(host.clone(), settings, "cc", Some(media)), remote)?;
+    let heard = if moss { 5760 } else { 1920 };
+    assert_eq!(summary["input_frames"], if moss { 28 } else { 24 });
+    assert_eq!(summary["input_complete"], true);
+    assert_eq!(summary["evidence"], "endpoint_acknowledged");
+    assert_eq!(summary["samples"]["consumed"], heard);
+    assert_eq!(
+        summary["samples"]["discarded"],
+        if moss { 19200 } else { 1280 }
+    );
+    assert_eq!(summary["samples"]["acknowledged_chunks"], u64::from(moss));
+    assert_eq!(summary["observations_accepted"], 1);
+    assert!(!summary.to_string().contains(SESSION));
+    assert!(!summary.to_string().contains("test-moss-id"));
+    assert!(!summary.to_string().contains("voice_test"));
+    assert_eq!(
+        *host.state.ranges.lock().await,
+        [(0, heard, if moss { "回放测试。" } else { "" }.into())]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplex_receipts_commit_only_confirmed_audio_even_across_interrupts() -> Result<()> {
+    tokio::try_join!(duplex("replay-gpt"), duplex("replay-moss"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hangup_without_input_or_audio_needs_no_followup_frame() -> Result<()> {
+    let (mut peer, media) = Endpoint::pair();
+    let settings = Settings::parse(json!({"realtime":true}), true)?;
+    let host = TestHost::default();
+    let close = async {
+        peer.expect("ready", None).await?;
+        peer.send(json!({"op":"closed","session":SESSION}), Bytes::new())
+    };
+    let call = run(host.clone(), settings, "ee", Some(media));
+    let (summary, ()) = timeout(Duration::from_secs(2), async {
+        tokio::try_join!(call, close)
+    })
+    .await??;
+    assert_eq!(summary["input_frames"], 0);
+    assert_eq!(summary["evidence"], "none");
+    assert!(host.state.ranges.lock().await.is_empty());
+    assert!(peer.rx.recv().await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn realtime_rejects_missing_authority_and_aborts_pending_speech_on_revocation() -> Result<()>
+{
+    let host = TestHost::default();
+    let (mut peer, media) = Endpoint::pair();
+    let settings = || Settings::parse(json!({"provider":"replay-gpt","realtime":true}), true);
+    assert!(run(host.clone(), settings()?, "dd", None).await.is_err());
+    assert!(run(
+        host.clone(),
+        Settings::parse(json!({}), true)?,
+        "dd",
+        Some(Endpoint::pair().1)
+    )
+    .await
+    .is_err());
+    let revoke = async {
+        peer.expect("ready", None).await?;
+        for n in 1..=6 {
+            peer.input(n)?;
+        }
+        peer.expect("pcm", Some(1)).await?;
+        host.state.cancelled.store(true, Ordering::Release);
+        host.state.revoke.notify_one();
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let (result, revoke) = tokio::join!(run(host.clone(), settings()?, "dd", Some(media)), revoke);
+    revoke?;
+    assert!(result.is_err());
+    assert!(peer.confirm(1).is_err());
+    assert!(peer.rx.recv().await.is_none());
+    assert!(host.state.ranges.lock().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_receipts_frame_gaps_and_lag_invalidate_the_stream() -> Result<()> {
+    for (header, data) in [
+        (
+            json!({"op":"pcm","seq":2,"session":SESSION}),
+            tone(16000, 20),
+        ),
+        (
+            json!({"op":"pcm","seq":1,"session":SESSION}),
+            tone(16000, 19),
+        ),
+        (
+            json!({"op":"consumed","seq":1,"session":SESSION}),
+            Bytes::new(),
+        ),
+        (json!({"op":"closed","session":SESSION}), tone(16000, 1)),
+    ] {
+        let (peer, media) = Endpoint::pair();
+        peer.send(header, data)?;
+        assert!(Media::receive(&mut Some(media)).await.is_err());
+    }
+    let (peer, media) = Endpoint::pair();
+    for n in 1..=33 {
+        peer.input(n)?;
+    }
+    assert!(Media::receive(&mut Some(media)).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn yield_flushes_only_prior_prefix_without_another_effect() -> Result<()> {
     let host = TestHost {
         yielding: true,
         ..Default::default()
     };
-    let summary = run(host.clone(), Settings::default(), "aa").await?;
+    let summary = run(host.clone(), Settings::parse(json!({}), true)?, "aa", None).await?;
     assert_eq!(summary["yielded"], true);
     assert_eq!(summary["input_frames"], 50);
     assert_eq!(host.state.ranges.lock().await.len(), 1);
@@ -189,21 +520,29 @@ async fn yield_flushes_only_prior_prefix_without_another_effect() -> Result<()> 
 }
 
 #[tokio::test]
-async fn hard_revoke_drops_audio_and_never_reuses_the_session() {
+async fn hard_revoke_drops_audio_and_never_reuses_the_session() -> Result<()> {
     let host = TestHost::default();
     let revoke = async {
         sleep(Duration::from_millis(140)).await;
         host.state.cancelled.store(true, Ordering::Release);
         host.state.revoke.notify_one();
     };
-    let (result, ()) = tokio::join!(run(host.clone(), Settings::default(), "bb"), revoke);
+    let (result, ()) = tokio::join!(
+        run(host.clone(), Settings::parse(json!({}), true)?, "bb", None),
+        revoke
+    );
     assert!(result.is_err());
     let checks = host.state.checks.load(Ordering::Relaxed);
     sleep(Duration::from_millis(60)).await;
     assert_eq!(host.state.checks.load(Ordering::Relaxed), checks);
-    assert!(run(host.clone(), Settings::default(), "bb").await.is_err());
+    assert!(
+        run(host.clone(), Settings::parse(json!({}), true)?, "bb", None)
+            .await
+            .is_err()
+    );
     assert!(host.state.ranges.lock().await.is_empty());
     assert!(host.state.boundaries.lock().await.is_empty());
+    Ok(())
 }
 
 #[test]

@@ -30,7 +30,7 @@ pub(crate) struct Ledger {
     pub(crate) stopped: u64,
 }
 
-pub(crate) struct ReplaySink {
+pub(crate) struct Playback {
     rate: usize,
     queue: VecDeque<Packet>,
     replies: HashMap<Reply, Response>,
@@ -42,7 +42,7 @@ pub(crate) struct ReplaySink {
     pub(crate) ledger: Ledger,
 }
 
-impl ReplaySink {
+impl Playback {
     pub(crate) fn new(provider: Provider) -> Self {
         Self {
             rate: provider.rate(),
@@ -196,13 +196,47 @@ impl ReplaySink {
         Some(ack)
     }
 
-    /// Spend exactly one playout quantum. Never infer delivery from elapsed
-    /// wall time, from a generated transcript, or from the server's done event.
-    pub(crate) fn tick(
+    /// Peek without committing. A quantum never spans two stoppable replies,
+    /// so a stop cannot let a late receipt advance a different reply.
+    pub(crate) fn preview(&self, mut outstanding: usize) -> Option<Vec<u8>> {
+        let first = self.queue.front()?.id.as_ref().map(|part| &part.reply);
+        let limit = self.rate * 2 / 50;
+        let mut data = Vec::with_capacity(limit);
+        for packet in &self.queue {
+            if packet.id.as_ref().map(|part| &part.reply) != first {
+                break;
+            }
+            let remaining = &packet.bytes[packet.cursor..];
+            let skip = outstanding.min(remaining.len());
+            outstanding -= skip;
+            let remaining = &remaining[skip..];
+            data.extend_from_slice(&remaining[..remaining.len().min(limit - data.len())]);
+            if data.len() == limit {
+                break;
+            }
+        }
+        (!data.is_empty()).then_some(data)
+    }
+
+    pub(crate) fn head_matches(&self, id: &Reply) -> bool {
+        self.queue
+            .front()
+            .and_then(|packet| packet.id.as_ref())
+            .is_some_and(|part| &part.reply == id)
+    }
+
+    /// Simulated playback spends exactly one quantum on the replay clock.
+    pub(crate) fn tick(&mut self, consume: impl FnMut(Bytes) -> Result<()>) -> Result<Vec<Value>> {
+        self.consume(2 * self.rate / 50, consume)
+    }
+
+    /// The live path commits exactly the source bytes behind the confirmed
+    /// frame, never its zero padding or data enqueued since it was sent.
+    pub(crate) fn consume(
         &mut self,
+        mut bytes: usize,
         mut consume: impl FnMut(Bytes) -> Result<()>,
     ) -> Result<Vec<Value>> {
-        let mut bytes = 2 * self.rate / 50;
         let mut acks = Vec::new();
         while bytes != 0 {
             let Some(packet) = self.queue.front_mut() else {
@@ -268,7 +302,7 @@ mod tests {
 
     #[test]
     fn stop_acks_only_the_incomplete_head_and_keeps_other_runs() -> Result<()> {
-        let mut sink = ReplaySink::new(Provider::Moss);
+        let mut sink = Playback::new(Provider::Moss);
         sink.enqueue(tone(48000, 10), part("a", "1"))?;
         sink.enqueue(tone(48000, 10), part("a", "1"))?;
         sink.enqueue(tone(48000, 80), part("a", "2"))?;
@@ -295,7 +329,7 @@ mod tests {
 
     #[test]
     fn revocation_and_overflow_never_manufacture_progress() -> Result<()> {
-        let mut sink = ReplaySink::new(Provider::Gpt);
+        let mut sink = Playback::new(Provider::Gpt);
         sink.enqueue(tone(16000, 12000), None)?;
         assert!(sink.enqueue(tone(16000, 1), None).is_err());
         assert!(sink.tick(|_| Err("revoked".into())).is_err());
